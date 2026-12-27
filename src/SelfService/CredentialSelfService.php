@@ -71,86 +71,59 @@ final readonly class CredentialSelfService
     /** @param array<string, mixed> $data */
     public function addFactor(AuthSession $session, string $factorId, array $data): SelfServiceResult
     {
+        $replaces = ($data['replace'] ?? false) === true;
+        $unwritten = $replaces ? null : WriteDisposition::NotCommitted;
+
         // Grace can restore an authenticator, but cannot use this generic API
         // to change the password or mint a new set of recovery credentials.
         $authoritative = $this->authorize($session, ! in_array($factorId, ['password', 'recovery_code'], true));
         if ($authoritative instanceof SelfServiceOutcome) {
-            return new SelfServiceResult($authoritative);
+            return new SelfServiceResult($authoritative, writeDisposition: $unwritten);
         }
 
         try {
             $factor = $this->factors->get($factorId);
         } catch (Throwable) {
-            return new SelfServiceResult(SelfServiceOutcome::Refused);
+            return new SelfServiceResult(SelfServiceOutcome::Refused, writeDisposition: $unwritten);
         }
 
-        $replaces = ($data['replace'] ?? false) === true;
-
         if (! $replaces) {
-            /*
-             * The factor call gets a transaction of its own, which every other
-             * path in this class already had by going through
-             * mutateCredentials(). Without it a driver that wrote and then threw
-             * left the write behind, and that residue is not mere untidiness.
-             * Measured: the failing call returned Refused with no secret and one
-             * active credential, and the IDENTICAL call afterwards -- with the
-             * shipped driver restored -- was then refused for CAPACITY, because
-             * TotpFactor caps active credentials at 1 and EnrollmentGuard
-             * enforces that as a POST-condition over the whole serialized write.
-             * Only a replacing call recovered, and nothing in the refusal said
-             * so. Rolling back restores the retry.
-             *
-             * Deliberately NOT routed through mutateCredentials() instead, which
-             * would have supplied the same transaction: that helper revokes
-             * siblings either side of the mutation and reports a revocation
-             * pass, and an additive enrollment revokes nothing -- claiming
-             * otherwise would be a false report about the caller's other
-             * sessions. For the same reason the outcome stays Refused. This
-             * closes a residue; it does not change what the branch claims.
-             *
-             * The result is taken from transaction()'s RETURN VALUE rather than
-             * assigned from inside the closure. Laravel's
-             * handleCommitTransactionException() rethrows a failed commit with
-             * the write uncommitted, so assigning inside would read that as a
-             * success and hand the caller a secret for a write that never
-             * landed.
-             */
-            $enrollment = SelfServiceOutcome::Refused;
-            $report = $this->failureCollector->collect($this->connection, function () use ($factor, $authoritative, $data, &$enrollment): void {
+            // Keep a rollback boundary even inside a caller's transaction.
+            // Additive enrollment does not run either sibling revocation pass.
+            $transaction = AdditiveEnrollmentTransaction::forConnection($this->connection);
+            $enrollment = null;
+            $failed = false;
+            $report = $this->failureCollector->collect($this->connection, function () use ($transaction, $factor, $authoritative, $data, &$enrollment, &$failed): void {
                 try {
-                    $enrollment = $this->connection->transaction(
+                    $enrollment = $transaction->run(
                         fn (): EnrollmentResult => $factor->enroll($authoritative->user_id, $data),
                     );
-                } catch (Throwable) {
-                    /*
-                     * Still caught INSIDE the collected scope, and the
-                     * transaction above does not make that redundant. Two
-                     * reasons, in order of how easily they are lost:
-                     *
-                     * collect() RETHROWS, so an exception allowed to escape its
-                     * scope means the report never comes back at all -- hoisting
-                     * this catch outside collect() leaves the success path
-                     * untouched and silently empties every failure path.
-                     *
-                     * And a transaction cannot reach past its own commit. A
-                     * failure in an afterCommit listener arrives here from
-                     * transaction() with the write already committed and the
-                     * issuer already asked and already failed, so a refusal is
-                     * not evidence that nothing happened. That report is exactly
-                     * the one the caller still needs. (#84 asks what the outcome
-                     * should be called in that case; nothing here decides it.)
-                     */
+
+                    if ($transaction->postCommitFailure !== null) {
+                        throw $transaction->postCommitFailure;
+                    }
+                } catch (Throwable $throwable) {
+                    // Catch inside collect(): it rethrows, so moving this catch
+                    // outside would lose the report from callbacks that ran.
+                    $failed = true;
+                    report($throwable);
                 }
             });
 
-            if ($enrollment instanceof SelfServiceOutcome) {
-                return new SelfServiceResult($enrollment, [], $report->driverFailures);
-            }
+            $disposition = $transaction->disposition;
+            $outcome = ! $failed
+                ? SelfServiceOutcome::Completed
+                : ($disposition === WriteDisposition::NotCommitted
+                    ? SelfServiceOutcome::Refused
+                    : SelfServiceOutcome::StateMayHaveChanged);
 
-            return new SelfServiceResult(SelfServiceOutcome::Completed, $enrollment->secrets, CredentialDriverFailureIdentity::merge(
-                $enrollment->driverFailures,
-                $report->driverFailures,
-            ));
+            return new SelfServiceResult(
+                $outcome,
+                $enrollment->secrets ?? [],
+                CredentialDriverFailureIdentity::merge($enrollment->driverFailures ?? [], $report->driverFailures),
+                $failed && $disposition !== WriteDisposition::NotCommitted ? [CredentialCleanupStep::PostCommitWork] : [],
+                $disposition,
+            );
         }
 
         return $this->mutateCredentials($authoritative, RevokedReason::CredentialChanged, function () use ($factor, $authoritative, $data): EnrollmentResult {
