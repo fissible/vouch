@@ -95,11 +95,14 @@ final readonly class CredentialSelfService
             $failed = false;
             $report = $this->failureCollector->collect($this->connection, function () use ($transaction, $factor, $authoritative, $data, &$enrollment, &$failed): void {
                 try {
-                    $enrollment = $transaction->run(
-                        fn (): EnrollmentResult => $factor->enroll($authoritative->user_id, $data),
-                    );
+                    $enroll = fn (): EnrollmentResult => $factor->enroll($authoritative->user_id, $data);
+                    // Without an observable manager, retain the transaction
+                    // boundary but make no claim about commit or rollback.
+                    $enrollment = $transaction !== null
+                        ? $transaction->run($enroll)
+                        : $this->connection->transaction($enroll);
 
-                    if ($transaction->postCommitFailure !== null) {
+                    if ($transaction?->postCommitFailure !== null) {
                         throw $transaction->postCommitFailure;
                     }
                 } catch (Throwable $throwable) {
@@ -110,7 +113,7 @@ final readonly class CredentialSelfService
                 }
             });
 
-            $disposition = $transaction->disposition;
+            $disposition = $transaction->disposition ?? WriteDisposition::Indeterminate;
             $outcome = ! $failed
                 ? SelfServiceOutcome::Completed
                 : ($disposition === WriteDisposition::NotCommitted

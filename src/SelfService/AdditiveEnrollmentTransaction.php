@@ -8,6 +8,7 @@ use Closure;
 use Fissible\Vouch\Factors\EnrollmentResult;
 use Illuminate\Database\Connection;
 use Illuminate\Database\DatabaseTransactionsManager;
+use ReflectionException;
 use ReflectionProperty;
 use Throwable;
 
@@ -40,15 +41,19 @@ final class AdditiveEnrollmentTransaction extends DatabaseTransactionsManager
         private readonly DatabaseTransactionsManager $delegate,
     ) {}
 
-    public static function forConnection(Connection $connection): self
+    public static function forConnection(Connection $connection): ?self
     {
         // Laravel exposes a setter but no getter. Read the actual connection's
         // manager, not the container binding: hosts can install their own, with
         // pending transactions and callbacks that must survive this scope.
-        $manager = (new ReflectionProperty(Connection::class, 'transactionsManager'))->getValue($connection);
+        try {
+            $manager = (new ReflectionProperty(Connection::class, 'transactionsManager'))->getValue($connection);
+        } catch (ReflectionException) {
+            return null;
+        }
 
         if (! $manager instanceof DatabaseTransactionsManager) {
-            throw new \LogicException('Enrollment requires a database transactions manager.');
+            return null;
         }
 
         return new self($connection, $manager);
