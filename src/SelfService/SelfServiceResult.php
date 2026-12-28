@@ -14,6 +14,12 @@ use Fissible\Vouch\Secrets\OneTimeSecret;
  * Enrollment material cannot be retrieved later. Keep the driver's original
  * OneTimeSecret instances so the caller can reveal them once into the response,
  * without putting plaintext in a session, log, event, or queued payload.
+ *
+ * writeDisposition is measured only by additive addFactor(); null means this
+ * path does not report it. A nested success is Indeterminate because its caller
+ * owns the commit, and its secrets must not be disclosed before that commit.
+ * A failed Indeterminate result withholds secrets; a confirmed commit retains
+ * them even when post-commit work failed.
  */
 final readonly class SelfServiceResult
 {
@@ -27,5 +33,6 @@ final readonly class SelfServiceResult
         public array $secrets = [],
         public array $driverFailures = [],
         public array $cleanupFailures = [],
+        public ?WriteDisposition $writeDisposition = null,
     ) {}
 }
